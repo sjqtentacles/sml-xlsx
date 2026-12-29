@@ -124,7 +124,7 @@ make all-tests   # both compilers
 make example     # write bin/demo.xlsx and read it back
 ```
 
-Both compilers report `108 passed, 0 failed`. The suite covers **golden XML**
+Both compilers report `118 passed, 0 failed`. The suite covers **golden XML**
 (the generated `xl/worksheets/sheet1.xml` and `xl/sharedStrings.xml` are
 asserted byte-for-byte against pinned references), write→read **round-trips**
 over every value variant (numbers, escaped strings, shared-string pooling,

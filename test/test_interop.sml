@@ -105,6 +105,15 @@ struct
       val () = reads "ISO date reads as its text"
         ("<row r=\"1\"><c r=\"A1\" t=\"d\"><v>2024-01-31</v></c></row>",
          "A1 '2024-01-31'")
+      (* openpyxl writes every formula this way *)
+      val () = reads "formula with an empty value"
+        ("<row r=\"1\"><c r=\"A1\"><f>1+1</f><v></v></c><c r=\"B1\" t=\"n\"><f>A1</f><v/></c></row>",
+         "A1 =1+1 -> 0.00; B1 =A1 -> 0.00")
+      val () = reads "a number cell with an empty value is skipped"
+        ("<row r=\"1\"><c r=\"A1\" t=\"n\"><v/></c><c r=\"B1\"><v></v></c><c r=\"C1\" t=\"str\"><v></v></c></row>",
+         "C1 ''")
+      val () = reads "a value that is no number is still refused"
+        ("<row r=\"1\"><c r=\"A1\"><v>x</v></c></row>", "Xlsx: malformed number: x")
       val () = reads "an undefined cell type is still refused"
         ("<row r=\"1\"><c r=\"A1\" t=\"q\"><v>1</v></c></row>",
          "Xlsx: unsupported cell type: q")
@@ -225,6 +234,12 @@ struct
            rels [rel ("rId1", odRel ^ "/worksheet", "worksheets/sheet1.xml")]),
           ("xl/worksheets/sheet1.xml", wsXml rows),
           ("xl/sharedStrings.xml", sstXml sis) ]
+      val () = located "relationships leading nowhere: the usual names"
+        [ ("_rels/.rels", rels [rel ("x", odRel ^ "/officeDocument", "xl/Workbook.xml")]),
+          ("xl/workbook.xml", wbXml),
+          ("xl/_rels/workbook.xml.rels", wbRels ("worksheets/sheet1.xml", "SharedStrings.xml")),
+          ("xl/worksheets/sheet1.xml", wsXml rows),
+          ("xl/sharedStrings.xml", sstXml sis) ]
       val () = located "parts starting with a byte-order mark"
         [ rootRels, ("xl/workbook.xml", "\239\187\191<?xml version=\"1.0\"?>" ^ wbXml),
           ("xl/_rels/workbook.xml.rels", wbRels ("worksheets/sheet1.xml", "sharedStrings.xml")),
@@ -249,6 +264,12 @@ struct
           (1E~11, "1E-11"), (~1.5E~11, "-1.5E-11"), (123456789012.5, "123456789012.5"),
           (1E20, "100000000000000000000"), (1E21, "1E+21"), (1E300, "1E+300"),
           (1.7976931348623157E308, "1.7976931348623157E+308") ]
+      (* powers of two: the same digits from both compilers *)
+      fun power e = Real.fromManExp { man = 1.0, exp = e }
+      val () = List.app writes
+        [ (power ~52, "2.2204460492503131E-16"), (power ~20, "0.00000095367431640625"),
+          (power ~122, "1.88079096131566E-37"), (power 70, "1.1805916207174113E+21"),
+          (power 1023, "8.98846567431158E+307"), (power ~1022, "2.2250738585072014E-308") ]
       val tiny = 1E~300 * 5E~24  (* rounds to the smallest positive real, 2^-1074 *)
       val () = writes (tiny * 5.0, "2.5E-323")
       val () = writes (tiny, "5E-324")

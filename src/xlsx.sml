@@ -84,30 +84,59 @@ struct
         | _ => NONE
     end
 
+  (* Whether the decimal `digits` * 10^k rounds to `a`, a finite positive real:
+     it must lie within half a unit in the last place of `a` (a quarter below a
+     power of two), ties going to an even mantissa. Computed exactly, because
+     `Real.fromString` is not: on arm64, Poly/ML 5.9.2 reads the shortest form
+     of many powers of two as half their value. *)
+  fun readsAs (a, digits, k) =
+    let
+      val { man, exp } = Real.toManExp a
+      (* a = m * 2^e; 2^~1074 is the unit of subnormal reals. The conversion is
+         of a whole number; TO_NEAREST is off by one there on Poly/ML 5.9.2. *)
+      val e = Int.max (exp - 53, ~1074)
+      val m = Real.toLargeInt IEEEReal.TO_ZERO
+                (Real.fromManExp { man = man, exp = exp - e })
+      val four : LargeInt.int = 4
+      val lo = four * m - (if m = 4503599627370496 andalso e > ~1074 then 1 else 2)
+      val hi = four * m + 2
+      fun scale (base, n) = if n > 0 then IntInf.pow (base, n) else 1
+      val unit = scale (2, e) * scale (10, ~k)
+      val v = four * valOf (LargeInt.fromString digits) * scale (10, k) * scale (2, ~e)
+    in
+      if m mod 2 = 0 then lo * unit <= v andalso v <= hi * unit
+      else lo * unit < v andalso v < hi * unit
+    end
+
   (* The shortest decimal that reads back as exactly `r`, written plainly for
      moderate exponents and as `1E-11` otherwise. `Real.fmt` with an explicit
      digit count is used because Real.toString differs between MLton and
      Poly/ML. 15 to 17 significant digits identify every normal real; subnormal
-     reals carry fewer, so for them the search starts at one digit. *)
+     reals carry fewer, so for them the search starts at one digit. Powers of
+     two go from 15 digits to 17, which more readers get right (see above). *)
   fun fmtNum r =
     if not (Real.isFinite r) then raise Xlsx "number is not finite"
     else if Real.== (r, 0.0) then (if Real.signBit r then "-0" else "0")
     else
       let
         val a = Real.abs r
-        fun sci n = Real.fmt (StringCvt.SCI (SOME n)) a
-        fun search n =
-          let val s = sci n in
-            if n >= 16 then s
-            else case Real.fromString s of
-                     SOME x => if Real.== (x, a) then s else search (n + 1)
-                   | NONE => search (n + 1)
+        (* the digits and exponent of `a` with n digits after the point *)
+        fun sci n =
+          let
+            val s = Real.fmt (StringCvt.SCI (SOME n)) a
+            val k = spanFrom (fn c => c <> #"E", s, 0)
+          in
+            (String.translate (fn #"." => "" | c => String.str c)
+                              (String.substring (s, 0, k)),
+             valOf (Int.fromString (String.extract (s, k + 1, NONE))))
           end
-        val s = search (if a < 2.3E~308 then 0 else 14)
-        val k = spanFrom (fn c => c <> #"E", s, 0)
-        val ex = valOf (Int.fromString (String.extract (s, k + 1, NONE)))
-        val ds = String.translate (fn #"." => "" | c => String.str c)
-                                  (String.substring (s, 0, k))
+        val next = if Real.== (#man (Real.toManExp a), 0.5) then 2 else 1
+        fun search n =
+          let val (ds, ex) = sci n in
+            if n >= 16 orelse readsAs (a, ds, ex - n) then (ds, ex)
+            else search (if n = 14 then n + next else n + 1)
+          end
+        val (ds, ex) = search (if a < 2.3E~308 then 0 else 14)
         fun trim n = if n > 1 andalso String.sub (ds, n - 1) = #"0" then trim (n - 1) else n
         val ds = String.substring (ds, 0, trim (String.size ds))
         val n = String.size ds
@@ -672,6 +701,10 @@ struct
                                 (firstChildNamed (el0, "f"))
           val vOpt = Option.map Xml.textContent (firstChildNamed (el0, "v"))
           val isOpt = if t = SOME "inlineStr" then firstChildNamed (el0, "is") else NONE
+          (* openpyxl writes a formula it has no result for with an empty <v> *)
+          val noNumber = Option.getOpt (vOpt, "") = ""
+                         andalso (t = NONE orelse t = SOME "n")
+          fun number () = Num (if noNumber then 0.0 else parseNum (valOf vOpt))
           fun vText () = Str (decodeText (Option.getOpt (vOpt, "")))
           fun baseValue () =
             case t of
@@ -686,15 +719,15 @@ struct
               (* `value` has no error or date variant: both read as their text *)
               | SOME "e" => vText ()
               | SOME "d" => vText ()
-              | SOME "n" => Num (parseNum (Option.getOpt (vOpt, "0")))
-              | NONE => Num (parseNum (Option.getOpt (vOpt, "0")))
+              | SOME "n" => number ()
+              | NONE => number ()
               | SOME other => raise Xlsx ("unsupported cell type: " ^ other)
         in
           (* skip structurally empty cells (no value, no formula) *)
           case fOpt of
               SOME f => SOME (cref, Formula (f, baseValue ()))
             | NONE =>
-                if Option.isSome vOpt orelse Option.isSome isOpt
+                if not noNumber andalso (Option.isSome vOpt orelse Option.isSome isOpt)
                 then SOME (cref, baseValue ())
                 else NONE
         end
@@ -781,12 +814,16 @@ struct
                         | NONE => false)
              rels)
 
-      (* without a usable relationship, fall back to the conventional names *)
+      (* the conventional name, unless a relationship leads to a part *)
+      fun locate (dirs, target, usual) =
+        case Option.map (fn t => resolveTarget (dirs, t)) target of
+            SOME name => if Option.isSome (Zip.find arc name) then name else usual
+          | NONE => usual
       val wbName =
-        case Option.mapPartial (fn s => targetOfKind (relationships s, "/officeDocument"))
-                               (findPart "_rels/.rels") of
-            SOME target => resolveTarget ([], target)
-          | NONE => "xl/workbook.xml"
+        locate ([], Option.mapPartial
+                      (fn s => targetOfKind (relationships s, "/officeDocument"))
+                      (findPart "_rels/.rels"),
+                "xl/workbook.xml")
       val (wbDirs, wbFile) = splitPart wbName
       val relEls =
         relationships (part (resolveTarget (wbDirs, "_rels/" ^ wbFile ^ ".rels")))
@@ -796,9 +833,7 @@ struct
           | NONE => raise Xlsx ("no relationship with Id " ^ rid)
 
       val sstName =
-        case targetOfKind (relEls, "/sharedStrings") of
-            SOME target => resolveTarget (wbDirs, target)
-          | NONE => "xl/sharedStrings.xml"
+        locate (wbDirs, targetOfKind (relEls, "/sharedStrings"), "xl/sharedStrings.xml")
       val sst =
         case findPart sstName of
             NONE => Vector.fromList []
