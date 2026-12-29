@@ -9,7 +9,10 @@
    (`&#nn;` / `&#xhh;`, encoded as UTF-8 via the vendored sml-unicode), empty /
    self-closing tags, and `xmlns` / `xmlns:prefix` namespace declarations with
    prefix resolution. A leading XML declaration (`<?xml ... ?>`), processing
-   instructions, and DOCTYPE markup are skipped.
+   instructions, and DOCTYPE markup are skipped. Input is UTF-8, or
+   ISO-8859-1 if the XML declaration says so (converted to UTF-8, unless it is
+   valid UTF-8 already); line ends are read as LF and white space in attribute
+   values as spaces, as XML 1.0 requires (2.11, 3.3.3).
 
    Namespaces are resolved during parsing: an element's `name` is its *local*
    name (the part after any `prefix:`), and `ns` is the resolved namespace URI
@@ -30,7 +33,8 @@ sig
 
   (* Raised by `parse` (and the lower-level helpers) on malformed input:
      mismatched / unclosed tags, bad entities, unbound namespace prefixes,
-     unterminated comments / CDATA, missing root element, etc. *)
+     duplicate attributes, malformed names, invalid UTF-8 or characters XML
+     forbids, unterminated comments / CDATA, missing root element, etc. *)
   exception Xml of string
 
   (* Parse a document (a leading UTF-8 byte order mark is skipped) and return
@@ -43,9 +47,13 @@ sig
 
   (* Serialize a node to a well-formed XML string. Text and attribute values
      are escaped; comments and CDATA are emitted verbatim, except that CDATA
-     containing `]]>` is split into adjacent sections; namespace prefixes are
-     reconstructed from the in-scope `xmlns` declarations. Raises `Xml` for a
-     comment containing `-->`, which has no escape. *)
+     containing `]]>` is split into adjacent sections, and a CR in CDATA is
+     written between two sections as `&#13;`; namespace prefixes are
+     reconstructed from the in-scope `xmlns` declarations. An element whose
+     `ns` is not declared in scope gets a declaration for it. An element with
+     `ns = NONE` is written without a prefix, so under an `xmlns="..."` given
+     in `attrs` it reads back in that namespace. Raises `Xml`
+     for a comment that contains `--` or ends in `-`, which has no escape. *)
   val render : node -> string
 
   (* Pre-order collection of every node in the subtree (root included) for
@@ -74,9 +82,10 @@ sig
 
   (* --- Escaping primitives --- *)
 
-  (* Escape `&`, `<`, `>` for a text context. *)
+  (* Escape `&`, `<`, `>` and CR for a text context. *)
   val escapeText : string -> string
 
-  (* Escape `&`, `<`, `>`, `"` for a double-quoted attribute value. *)
+  (* Escape `&`, `<`, `>`, `"`, tab, LF and CR for a double-quoted attribute
+     value. *)
   val escapeAttr : string -> string
 end
