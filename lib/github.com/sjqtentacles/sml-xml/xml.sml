@@ -64,7 +64,10 @@ struct
       fun fold (c, acc) =
         case acc of
             NONE => NONE
-          | SOME v => (case digitVal c of SOME d => SOME (v * base + d) | NONE => NONE)
+          | SOME v =>
+              (* stop here: more digits could overflow a 32-bit int *)
+              if v > 0x10FFFF then err "character reference out of range"
+              else (case digitVal c of SOME d => SOME (v * base + d) | NONE => NONE)
     in
       case CharVector.foldl fold (SOME 0) ds of
           SOME cp => (Unicode.encodeUtf8 [cp]
@@ -162,16 +165,23 @@ struct
         NONE => loc
       | SOME uri =>
           if dflt = SOME uri then loc
-          else case List.find (fn (_, u) => u = uri) prefixes of
+          else
+            let
+              (* an inner declaration may have rebound p to another URI *)
+              fun bound p = Option.map #2 (List.find (fn (k, _) => k = p) prefixes)
+            in
+              case List.find (fn (p, u) => u = uri andalso bound p = SOME uri) prefixes of
                    SOME (p, _) => p ^ ":" ^ loc
                  | NONE => if uri = xmlNsUri then "xml:" ^ loc else loc
+            end
 
   (* ---- parser ------------------------------------------------------------ *)
 
   fun parse input =
     let
       val n = String.size input
-      val pos = ref 0
+      (* skip a leading UTF-8 byte order mark *)
+      val pos = ref (if String.isPrefix "\239\187\191" input then 3 else 0)
 
       fun peek () = if !pos < n then SOME (String.sub (input, !pos)) else NONE
       fun adv () = pos := !pos + 1
@@ -377,14 +387,31 @@ struct
 
   (* ---- serializer -------------------------------------------------------- *)
 
+  (* `]]>` cannot occur inside a CDATA section, so end the section after `]]`
+     and put the `>` in a new one. *)
+  fun cdata s =
+    let
+      fun go (sub, acc) =
+        let val (a, b) = Substring.position "]]>" sub
+        in
+          if Substring.isEmpty b then String.concat (List.rev (Substring.string a :: acc))
+          else go (Substring.triml 2 b,
+                   "]]]]><![CDATA[" :: Substring.string a :: acc)
+        end
+    in
+      "<![CDATA[" ^ go (Substring.full s, []) ^ "]]>"
+    end
+
   fun render node =
     let
       fun renderAttr (k, v) = " " ^ k ^ "=\"" ^ escapeAttr v ^ "\""
       fun go (scope, node) =
         case node of
             Text s => escapeText s
-          | Comment s => "<!--" ^ s ^ "-->"
-          | CData s => "<![CDATA[" ^ s ^ "]]>"
+          | Comment s =>
+              if String.isSubstring "-->" s then err "comment contains -->"
+              else "<!--" ^ s ^ "-->"
+          | CData s => cdata s
           | Element { name, ns, attrs, children } =>
               let
                 val scope' = addDecls (attrs, scope)

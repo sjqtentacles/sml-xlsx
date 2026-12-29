@@ -33,7 +33,8 @@ sig
      unterminated comments / CDATA, missing root element, etc. *)
   exception Xml of string
 
-  (* Parse a document and return its root element. Raises `Xml` on malformed
+  (* Parse a document (a leading UTF-8 byte order mark is skipped) and return
+     its root element. Raises `Xml` on malformed
      input or when there is no root element. *)
   val parse : string -> node
 
@@ -41,8 +42,10 @@ sig
   val parseOpt : string -> node option
 
   (* Serialize a node to a well-formed XML string. Text and attribute values
-     are escaped; comments and CDATA are emitted verbatim; namespace prefixes
-     are reconstructed from the in-scope `xmlns` declarations. *)
+     are escaped; comments and CDATA are emitted verbatim, except that CDATA
+     containing `]]>` is split into adjacent sections; namespace prefixes are
+     reconstructed from the in-scope `xmlns` declarations. Raises `Xml` for a
+     comment containing `-->`, which has no escape. *)
   val render : node -> string
 
   (* Pre-order collection of every node in the subtree (root included) for
