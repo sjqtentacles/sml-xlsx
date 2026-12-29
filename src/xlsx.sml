@@ -42,45 +42,164 @@ struct
         | go (i, x :: rest) = f (i, x) :: go (i + 1, rest)
     in go (0, xs) end
 
-  (* split an A1-style reference into (column letters, row number). *)
-  fun splitRef r =
+  (* The end of the run of characters satisfying `p` that starts at `i`. *)
+  fun spanFrom (p, s, i) =
     let
-      val n = String.size r
-      fun loop i =
-        if i < n andalso Char.isAlpha (String.sub (r, i)) then loop (i + 1) else i
-      val k = loop 0
-    in
-      (String.substring (r, 0, k), String.extract (r, k, NONE))
+      val n = String.size s
+      fun loop j = if j < n andalso p (String.sub (s, j)) then loop (j + 1) else j
+    in loop i end
+
+  (* Column letters to a 1-based column number ("A" is 1, "AA" is 27). At most
+     six letters are accepted, which keeps the number inside a 32-bit `int`. *)
+  fun colNumber s =
+    if s = "" orelse String.size s > 6 orelse not (CharVector.all Char.isAlpha s)
+    then NONE
+    else SOME (CharVector.foldl
+                 (fn (c, n) => n * 26 + (ord (Char.toUpper c) - ord #"A" + 1)) 0 s)
+
+  fun colName n =
+    let
+      fun go (0, cs) = String.implode cs
+        | go (n, cs) =
+            go ((n - 1) div 26, chr (ord #"A" + (n - 1) mod 26) :: cs)
+    in go (n, []) end
+
+  (* A 1-based row number. Parsed via `IntInf` and bounded to the portable
+     signed-32-bit range, so a huge row in a malformed reference is rejected
+     identically on MLton and Poly/ML. *)
+  fun rowNumber s =
+    if s = "" orelse not (CharVector.all Char.isDigit s) then NONE
+    else
+      case IntInf.fromString s of
+          SOME n => if n >= 1 andalso n <= 2147483647 then SOME (IntInf.toInt n)
+                    else NONE
+        | NONE => NONE
+
+  (* Parse an A1-style reference to (row, column). *)
+  fun parseRef r =
+    let val k = spanFrom (Char.isAlpha, r, 0) in
+      case (rowNumber (String.extract (r, k, NONE)),
+            colNumber (String.substring (r, 0, k))) of
+          (SOME row, SOME col) => SOME (row, col)
+        | _ => NONE
     end
 
-  fun rowNumOf r =
-    (* Parse the row number via `IntInf` (never overflows) and bound to the
-       portable signed-32-bit range, so a huge row in a malformed reference is
-       rejected identically on MLton and Poly/ML rather than raising `Overflow`
-       under MLton's 32-bit `int`. *)
-    case IntInf.fromString (#2 (splitRef r)) of
-        SOME n => if n >= 0 andalso n <= 2147483647 then IntInf.toInt n
-                  else raise Xlsx ("cell row out of range: " ^ r)
-      | NONE => raise Xlsx ("malformed cell reference: " ^ r)
-
-  (* Deterministic decimal formatting independent of the compiler's
-     Real.toString / GEN behaviour (which differs between MLton and Poly/ML):
-     fixed-point with 10 fractional digits, then trailing zeros (and a bare
-     decimal point) trimmed and SML's '~' sign rewritten as '-'. *)
+  (* The shortest decimal that reads back as exactly `r`, written plainly for
+     moderate exponents and as `1E-11` otherwise. `Real.fmt` with an explicit
+     digit count is used because Real.toString differs between MLton and
+     Poly/ML. 15 to 17 significant digits identify every normal real; subnormal
+     reals carry fewer, so for them the search starts at one digit. *)
   fun fmtNum r =
+    if not (Real.isFinite r) then raise Xlsx "number is not finite"
+    else if Real.== (r, 0.0) then (if Real.signBit r then "-0" else "0")
+    else
+      let
+        val a = Real.abs r
+        fun sci n = Real.fmt (StringCvt.SCI (SOME n)) a
+        fun search n =
+          let val s = sci n in
+            if n >= 16 then s
+            else case Real.fromString s of
+                     SOME x => if Real.== (x, a) then s else search (n + 1)
+                   | NONE => search (n + 1)
+          end
+        val s = search (if a < 2.3E~308 then 0 else 14)
+        val k = spanFrom (fn c => c <> #"E", s, 0)
+        val ex = valOf (Int.fromString (String.extract (s, k + 1, NONE)))
+        val ds = String.translate (fn #"." => "" | c => String.str c)
+                                  (String.substring (s, 0, k))
+        fun trim n = if n > 1 andalso String.sub (ds, n - 1) = #"0" then trim (n - 1) else n
+        val ds = String.substring (ds, 0, trim (String.size ds))
+        val n = String.size ds
+        fun zeros k = CharVector.tabulate (k, fn _ => #"0")
+        fun point i =
+          if i >= n then ds
+          else String.substring (ds, 0, i) ^ "." ^ String.extract (ds, i, NONE)
+        val body =
+          if ex < ~10 then point 1 ^ "E-" ^ Int.toString (~ ex)
+          else if ex > 20 then point 1 ^ "E+" ^ Int.toString ex
+          else if ex < 0 then "0." ^ zeros (~ ex - 1) ^ ds
+          else if n <= ex + 1 then ds ^ zeros (ex + 1 - n)
+          else point (ex + 1)
+      in
+        if r < 0.0 then "-" ^ body else body
+      end
+
+  (* ---- escaped characters (ST_Xstring) ------------------------------------ *)
+
+  (* SpreadsheetML writes a character that XML 1.0 cannot hold as `_xHHHH_`
+     (a UTF-16 code unit in hex), and the `_` of text that already looks like
+     such an escape as `_x005F_`. *)
+
+  fun hexVal c =
+    if Char.isDigit c then ord c - ord #"0"
+    else ord (Char.toLower c) - ord #"a" + 10
+
+  (* the code unit of an escape starting at position i *)
+  fun escapeAt (s, i) =
+    if i + 7 <= String.size s
+       andalso String.sub (s, i) = #"_" andalso String.sub (s, i + 1) = #"x"
+       andalso String.sub (s, i + 6) = #"_"
+    then
+      let val h = String.substring (s, i + 2, 4) in
+        if CharVector.all Char.isHexDigit h
+        then SOME (CharVector.foldl (fn (c, n) => n * 16 + hexVal c) 0 h)
+        else NONE
+      end
+    else NONE
+
+  fun encodeText s =
     let
-      val raw = Real.fmt (StringCvt.FIX (SOME 10)) r
-      val raw = String.map (fn #"~" => #"-" | c => c) raw
+      val _ = Unicode.decodeUtf8 s
+              handle Unicode.Malformed _ => raise Xlsx "text is not valid UTF-8"
+      val n = String.size s
+      fun ctrl c =
+        "_x00" ^ StringCvt.padLeft #"0" 2 (Int.fmt StringCvt.HEX (ord c)) ^ "_"
+      fun noncharacter i =
+        i + 3 <= n andalso
+        (case String.substring (s, i, 3) of
+             "\239\191\190" => true
+           | "\239\191\191" => true
+           | _ => false)
+      fun go (i, acc) =
+        if i >= n then String.concat (List.rev acc)
+        else
+          let val c = String.sub (s, i) in
+            if c < #" " andalso c <> #"\t" andalso c <> #"\n" then
+              go (i + 1, ctrl c :: acc)
+            else if c = #"_" andalso Option.isSome (escapeAt (s, i)) then
+              go (i + 1, "_x005F_" :: acc)
+            else if c = #"\239" andalso noncharacter i then
+              go (i + 3, (if String.sub (s, i + 2) = #"\190" then "_xFFFE_"
+                          else "_xFFFF_") :: acc)
+            else go (i + 1, String.str c :: acc)
+          end
+    in go (0, []) end
+
+  (* Undo `encodeText`. A surrogate pair of escapes is one character; a lone
+     surrogate has no UTF-8 form and stays as the text it is. *)
+  fun decodeText s =
+    let
+      val n = String.size s
+      fun go (i, acc) =
+        if i >= n then String.concat (List.rev acc)
+        else
+          case escapeAt (s, i) of
+              NONE => go (i + 1, String.str (String.sub (s, i)) :: acc)
+            | SOME u =>
+                if u < 0xD800 orelse u > 0xDFFF then
+                  go (i + 7, Unicode.encodeUtf8 [u] :: acc)
+                else
+                  (case escapeAt (s, i + 7) of
+                       SOME v =>
+                         if u < 0xDC00 andalso v >= 0xDC00 andalso v <= 0xDFFF then
+                           go (i + 14,
+                               Unicode.encodeUtf8
+                                 [0x10000 + (u - 0xD800) * 1024 + (v - 0xDC00)] :: acc)
+                         else go (i + 7, String.substring (s, i, 7) :: acc)
+                     | NONE => go (i + 7, String.substring (s, i, 7) :: acc))
     in
-      if String.isSubstring "." raw then
-        let
-          fun dropZeros (#"0" :: rest) = dropZeros rest
-            | dropZeros (#"." :: rest) = rest
-            | dropZeros cs = cs
-        in
-          String.implode (List.rev (dropZeros (List.rev (String.explode raw))))
-        end
-      else raw
+      if String.isSubstring "_x" s then go (0, []) else s
     end
 
   (* ---- shared-string pool ------------------------------------------------ *)
@@ -111,7 +230,7 @@ struct
   fun text s = Xml.Text s
 
   fun vEl s = el ("v", [], [text s])
-  fun fEl f = el ("f", [], [text f])
+  fun fEl f = el ("f", [], [text (encodeText f)])
 
   fun cellNode uniq (cref, value) =
     let
@@ -130,7 +249,7 @@ struct
               val (extra, vstr) =
                 case cached of
                     Num r => ([], fmtNum r)
-                  | Str s => ([("t", "str")], s)
+                  | Str s => ([("t", "str")], encodeText s)
                   | Bool b => ([("t", "b")], if b then "1" else "0")
                   | Formula _ => raise Xlsx "nested formula is not supported"
             in
@@ -139,37 +258,57 @@ struct
         | v => let val (extra, vnode) = base v in c (extra, [vnode]) end
     end
 
-  fun rowNode uniq cells =
+  (* Consumers require rows in ascending order and, within a row, cells in
+     ascending column order, each at most once. *)
+  fun sortCells (cells : cell list) =
     let
-      val rn = rowNumOf (#1 (hd cells))
+      fun place (c as (r, _)) =
+        case parseRef r of
+            SOME pos => (pos, c)
+          | NONE => raise Xlsx ("malformed cell reference: " ^ r)
+      fun cmp ((r1, c1), (r2, c2)) =
+        case Int.compare (r1, r2) of EQUAL => Int.compare (c1, c2) | ord => ord
+      fun merge ([], ys, acc) = List.revAppend (acc, ys)
+        | merge (xs, [], acc) = List.revAppend (acc, xs)
+        | merge (x :: xs, y :: ys, acc) =
+            (case cmp (#1 x, #1 y) of
+                 LESS => merge (xs, y :: ys, x :: acc)
+               | GREATER => merge (x :: xs, ys, y :: acc)
+               | EQUAL => raise Xlsx ("duplicate cell reference: " ^ #1 (#2 y)))
+      fun sort [] = []
+        | sort [x] = [x]
+        | sort xs =
+            let val k = List.length xs div 2
+            in merge (sort (List.take (xs, k)), sort (List.drop (xs, k)), []) end
     in
-      el ("row", [("r", Int.toString rn)], List.map (cellNode uniq) cells)
+      sort (List.map place cells)
     end
 
+  (* Group sorted cells into (row number, cells) runs. *)
   fun groupRows cells =
     let
-      val ordered =
-        List.foldl
-          (fn ((r, _), acc) =>
-             let val rn = rowNumOf r in
-               if List.exists (fn x => x = rn) acc then acc else acc @ [rn]
-             end)
-          [] cells
+      fun go ([], acc) = List.rev acc
+        | go (((r, _), c) :: rest, (r', cs) :: acc) =
+            if r = r' then go (rest, (r', c :: cs) :: acc)
+            else go (rest, (r, [c]) :: (r', cs) :: acc)
+        | go (((r, _), c) :: rest, []) = go (rest, [(r, [c])])
     in
-      List.map
-        (fn rn => List.filter (fn (r, _) => rowNumOf r = rn) cells)
-        ordered
+      List.map (fn (r, cs) => (r, List.rev cs)) (go (cells, []))
     end
+
+  fun rowNode uniq (rn, cells) =
+    el ("row", [("r", Int.toString rn)], List.map (cellNode uniq) cells)
 
   fun worksheetNode uniq (sh : sheet) =
     let
-      val rows = List.map (rowNode uniq) (groupRows (#cells sh))
+      val rows = List.map (rowNode uniq) (groupRows (sortCells (#cells sh)))
     in
       el ("worksheet", [("xmlns", mainNs)], [el ("sheetData", [], rows)])
     end
 
-  fun siNode s =
+  fun siNode s0 =
     let
+      val s = encodeText s0
       (* preserve significant leading/trailing whitespace per the spec *)
       val needPreserve =
         s <> "" andalso
@@ -290,20 +429,36 @@ struct
 
   fun parseDoc s = Xml.parse s
 
+  fun childrenNamed (node, nm) =
+    List.filter (fn c => Xml.localName c = SOME nm) (Xml.children node)
+
   fun firstChildNamed (node, nm) =
-    case Xml.byName nm node of x :: _ => SOME x | [] => NONE
+    case childrenNamed (node, nm) of x :: _ => SOME x | [] => NONE
 
   fun reqAttr (node, k) =
     case Xml.getAttr node k of
         SOME v => v
       | NONE => raise Xlsx ("missing attribute '" ^ k ^ "'")
 
+  (* The text of an `<si>` or `<is>`: its own `<t>` and those of its rich-text
+     runs `<r>`. Phonetic runs `<rPh>` are a reading aid, not part of it. *)
+  fun richText node =
+    decodeText
+      (String.concat
+         (List.map
+            (fn c =>
+               case Xml.localName c of
+                   SOME "t" => Xml.textContent c
+                 | SOME "r" => String.concat (List.map Xml.textContent (childrenNamed (c, "t")))
+                 | _ => "")
+            (Xml.children node)))
+
   fun parseSst s =
     let
       val root = parseDoc s
       val sis = Xml.byName "si" root
     in
-      Vector.fromList (List.map Xml.textContent sis)
+      Vector.fromList (List.map richText sis)
     end
 
   fun parseNum vs =
@@ -336,16 +491,188 @@ struct
         | NONE => ""
     end
 
+  (* ---- shared formulas --------------------------------------------------- *)
+
+  (* The last column (XFD) and row a formula can refer to. *)
+  val maxCol = 16384
+  val maxRow = 1048576
+
+  (* Rewrite a formula as if it were filled `dRow` rows down and `dCol` columns
+     right: relative references move, `$`-anchored parts stay. Text literals,
+     quoted sheet names, `[...]` parts, function names, sheet names and defined
+     names are copied. A reference that would leave the sheet becomes #REF!. *)
+  fun shiftFormula (dRow, dCol) f =
+    let
+      val n = String.size f
+      fun at i = if i < n then String.sub (f, i) else #"\000"
+      fun slice (i, j) = String.substring (f, i, j - i)
+      fun isWord c =
+        Char.isAlphaNum c orelse c = #"_" orelse c = #"." orelse c = #"$"
+        orelse c = #"\\" orelse c = #"?" orelse c >= #"\128"
+      fun wordEnd i = spanFrom (isWord, f, i)
+
+      (* past the closing quote; a doubled quote is an escaped one *)
+      fun quoted (q, i) =
+        if i >= n then n
+        else if at i <> q then quoted (q, i + 1)
+        else if at (i + 1) = q then quoted (q, i + 2)
+        else i + 1
+      (* past the matching bracket; an apostrophe escapes the next character *)
+      fun bracketed (depth, i) =
+        if i >= n then n
+        else case at i of
+                 #"'" => bracketed (depth, i + 2)
+               | #"[" => bracketed (depth + 1, i + 1)
+               | #"]" => if depth = 1 then i + 1 else bracketed (depth - 1, i + 1)
+               | _ => bracketed (depth, i + 1)
+
+      fun shiftBy (parse, print, limit, delta) (anchored, s) =
+        case parse s of
+            NONE => NONE
+          | SOME k =>
+              if k > limit then NONE
+              else if anchored then SOME (SOME ("$" ^ s))
+              else if k + delta < 1 orelse k + delta > limit then SOME NONE
+              else SOME (SOME (print (k + delta)))
+      val shiftCol = shiftBy (colNumber, colName, maxCol, dCol)
+      val shiftRow = shiftBy (rowNumber, Int.toString, maxRow, dRow)
+
+      (* `$`-prefix flag and the rest of a word *)
+      fun anchor w =
+        if String.isPrefix "$" w then (true, String.extract (w, 1, NONE)) else (false, w)
+
+      (* NONE: not a reference; SOME NONE: a reference off the sheet *)
+      fun cellWord w =
+        let
+          val (ca, w1) = anchor w
+          val k = spanFrom (Char.isAlpha, w1, 0)
+        in
+          case (shiftCol (ca, String.substring (w1, 0, k)),
+                shiftRow (anchor (String.extract (w1, k, NONE)))) of
+              (SOME (SOME c), SOME (SOME r)) => SOME (SOME (c ^ r))
+            | (SOME _, SOME _) => SOME NONE
+            | _ => NONE
+        end
+
+      (* a word followed by one of these names something else *)
+      fun isPlain j = at j <> #"(" andalso at j <> #"!" andalso at j <> #"["
+
+      (* whole columns `A:C` or whole rows `1:3` *)
+      fun lineRange (w1, w2) =
+        let
+          fun both shift =
+            case (shift (anchor w1), shift (anchor w2)) of
+                (SOME (SOME a), SOME (SOME b)) => SOME (a ^ ":" ^ b)
+              | (SOME _, SOME _) => SOME "#REF!"
+              | _ => NONE
+        in
+          case both shiftCol of NONE => both shiftRow | r => r
+        end
+
+      fun word (i, acc) =
+        let
+          val j = wordEnd i
+          val w = slice (i, j)
+          fun single () =
+            go (j, (case if isPlain j then cellWord w else NONE of
+                        SOME (SOME w') => w'
+                      | SOME NONE => "#REF!"
+                      | NONE => w) :: acc)
+        in
+          if at j = #":" then
+            let val k = wordEnd (j + 1) in
+              case if isPlain k then lineRange (w, slice (j + 1, k)) else NONE of
+                  SOME r => go (k, r :: acc)
+                | NONE => single ()
+            end
+          else single ()
+        end
+
+      and go (i, acc) =
+        if i >= n then String.concat (List.rev acc)
+        else
+          let
+            val c = at i
+            fun copyTo j = go (j, slice (i, j) :: acc)
+          in
+            if c = #"\"" orelse c = #"'" then copyTo (quoted (c, i + 1))
+            else if c = #"[" then copyTo (Int.min (n, bracketed (0, i)))
+            else if isWord c then word (i, acc)
+            else copyTo (i + 1)
+          end
+    in
+      if dRow = 0 andalso dCol = 0 then f else go (0, [])
+    end
+
+  (* Pair every `<c>` of a worksheet with its reference and position. The `r`
+     attribute is optional on both `<row>` and `<c>`: without it a row follows
+     the previous row, and a cell the previous cell of its row. *)
+  fun placedCells root =
+    let
+      fun nextRow r =
+        if r >= 2147483647 then raise Xlsx "cell row out of range" else r + 1
+      fun inRow (_, _, [], acc) = acc
+        | inRow (row, prev, c :: cs, acc) =
+            let
+              val attr = Xml.getAttr c "r"
+              val pos as (_, col) =
+                Option.getOpt (Option.mapPartial parseRef attr, (row, prev + 1))
+              val cref = case attr of
+                             SOME r => r
+                           | NONE => colName col ^ Int.toString row
+            in
+              inRow (row, col, cs, (cref, pos, c) :: acc)
+            end
+      fun rows (_, [], acc) = List.rev acc
+        | rows (prev, r :: rs, acc) =
+            let
+              val row = case Option.mapPartial rowNumber (Xml.getAttr r "r") of
+                            SOME n => n
+                          | NONE => nextRow prev
+            in
+              rows (row, rs, inRow (row, 0, childrenNamed (r, "c"), acc))
+            end
+    in
+      rows (0, List.concat (List.map (fn d => childrenNamed (d, "row"))
+                                     (childrenNamed (root, "sheetData"))), [])
+    end
+
   fun parseWorksheet (sst, s) =
     let
-      val root = parseDoc s
-      val cs = Xml.byName "c" root
-      fun parseCell el0 =
+      val cells = placedCells (parseDoc s)
+
+      (* The cells that carry the text of a shared formula, latest first. *)
+      fun master (_, pos, c) =
+        case firstChildNamed (c, "f") of
+            NONE => NONE
+          | SOME f =>
+              (case (Xml.getAttr f "t", Xml.getAttr f "si", Xml.textContent f) of
+                   (_, _, "") => NONE
+                 | (SOME "shared", SOME si, txt) => SOME (si, (pos, decodeText txt))
+                 | _ => NONE)
+      val allMasters = List.mapPartial master cells
+
+      fun formulaText (masters, (row, col), f) =
+        case (Xml.textContent f, Xml.getAttr f "t", Xml.getAttr f "si") of
+            ("", SOME "shared", SOME si) =>
+              let
+                fun look ms = Option.map #2 (List.find (fn (k, _) => k = si) ms)
+                val m = case look masters of NONE => look allMasters | m => m
+              in
+                case m of
+                    SOME ((r0, c0), txt) => shiftFormula (row - r0, col - c0) txt
+                  | NONE => ""
+              end
+          | (txt, _, _) => decodeText txt
+
+      fun parseCell (masters, (cref, pos, el0)) =
         let
-          val cref = reqAttr (el0, "r")
           val t = Xml.getAttr el0 "t"
-          val fOpt = Option.map Xml.textContent (firstChildNamed (el0, "f"))
+          val fOpt = Option.map (fn f => formulaText (masters, pos, f))
+                                (firstChildNamed (el0, "f"))
           val vOpt = Option.map Xml.textContent (firstChildNamed (el0, "v"))
+          val isOpt = if t = SOME "inlineStr" then firstChildNamed (el0, "is") else NONE
+          fun vText () = Str (decodeText (Option.getOpt (vOpt, "")))
           fun baseValue () =
             case t of
                 SOME "s" =>
@@ -353,19 +680,85 @@ struct
                        SOME vs => Str (sstLookup (sst, vs))
                      | NONE => Str "")
               | SOME "b" => Bool (vOpt = SOME "1")
-              | SOME "str" => Str (Option.getOpt (vOpt, ""))
+              | SOME "str" => vText ()
+              | SOME "inlineStr" =>
+                  (case isOpt of SOME is => Str (richText is) | NONE => vText ())
+              (* `value` has no error or date variant: both read as their text *)
+              | SOME "e" => vText ()
+              | SOME "d" => vText ()
               | SOME "n" => Num (parseNum (Option.getOpt (vOpt, "0")))
               | NONE => Num (parseNum (Option.getOpt (vOpt, "0")))
               | SOME other => raise Xlsx ("unsupported cell type: " ^ other)
         in
           (* skip structurally empty cells (no value, no formula) *)
-          case (fOpt, vOpt) of
-              (NONE, NONE) => NONE
-            | (SOME f, _) => SOME (cref, Formula (f, baseValue ()))
-            | (NONE, _) => SOME (cref, baseValue ())
+          case fOpt of
+              SOME f => SOME (cref, Formula (f, baseValue ()))
+            | NONE =>
+                if Option.isSome vOpt orelse Option.isSome isOpt
+                then SOME (cref, baseValue ())
+                else NONE
+        end
+
+      fun go (_, [], acc) = List.rev acc
+        | go (masters, c :: cs, acc) =
+            go ((case master c of SOME m => m :: masters | NONE => masters), cs,
+                case parseCell (masters, c) of SOME x => x :: acc | NONE => acc)
+    in
+      go ([], cells, [])
+    end
+
+  (* ---- package relationships --------------------------------------------- *)
+
+  (* The strict-conformance spelling of `odRelNs`. *)
+  val strictRelNs = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+  fun isRelNs uri = uri = odRelNs orelse uri = strictRelNs
+
+  (* Split a part name into its directory segments, innermost first, and its
+     file name. *)
+  fun splitPart name =
+    case List.rev (String.tokens (fn c => c = #"/") name) of
+        file :: dirs => (dirs, file)
+      | [] => ([], "")
+
+  (* Resolve a relationship target against the directory of its source part. *)
+  fun resolveTarget (dirs, target) =
+    let
+      fun step (".", ds) = ds
+        | step ("..", ds) = (case ds of _ :: up => up | [] => [])
+        | step (seg, ds) = seg :: ds
+      val base = if String.isPrefix "/" target then [] else dirs
+    in
+      String.concatWith "/"
+        (List.rev (List.foldl step base (String.tokens (fn c => c = #"/") target)))
+    end
+
+  (* Every `<sheet>` of a workbook with its relationship id. The id attribute
+     is `id` in the relationships namespace, whatever prefix the file binds. *)
+  fun sheetEntries wbRoot =
+    let
+      fun attrsOf (Xml.Element { attrs, ... }) = attrs
+        | attrsOf _ = []
+      fun relId (sheetsEl, sheetEl) =
+        let
+          val scope = attrsOf sheetEl @ attrsOf sheetsEl @ attrsOf wbRoot
+          fun isId (k, _) =
+            String.isSuffix ":id" k andalso
+            (case List.find
+                    (fn (a, _) => a = "xmlns:" ^ String.substring (k, 0, String.size k - 3))
+                    scope of
+                 SOME (_, uri) => isRelNs uri
+               | NONE => false)
+        in
+          case List.find isId (attrsOf sheetEl) of
+              SOME (_, rid) => rid
+            | NONE => reqAttr (sheetEl, "r:id")
         end
     in
-      List.mapPartial parseCell cs
+      List.concat
+        (List.map
+           (fn ss => List.map (fn sh => (reqAttr (sh, "name"), relId (ss, sh)))
+                              (childrenNamed (ss, "sheet")))
+           (childrenNamed (wbRoot, "sheets")))
     end
 
   fun fromBytes bytes =
@@ -378,31 +771,44 @@ struct
             SOME s => s
           | NONE => raise Xlsx ("missing package part: " ^ name)
 
-      val sst =
-        case findPart "xl/sharedStrings.xml" of
-            NONE => Vector.fromList []
-          | SOME s => parseSst s
+      fun relationships s = Xml.byName "Relationship" (parseDoc s)
+      (* the target of the first relationship of the given kind *)
+      fun targetOfKind (rels, kind) =
+        Option.map (fn e => reqAttr (e, "Target"))
+          (List.find
+             (fn e => case Xml.getAttr e "Type" of
+                          SOME ty => ty = odRelNs ^ kind orelse ty = strictRelNs ^ kind
+                        | NONE => false)
+             rels)
 
-      val relsRoot = parseDoc (part "xl/_rels/workbook.xml.rels")
-      val relEls = Xml.byName "Relationship" relsRoot
+      (* without a usable relationship, fall back to the conventional names *)
+      val wbName =
+        case Option.mapPartial (fn s => targetOfKind (relationships s, "/officeDocument"))
+                               (findPart "_rels/.rels") of
+            SOME target => resolveTarget ([], target)
+          | NONE => "xl/workbook.xml"
+      val (wbDirs, wbFile) = splitPart wbName
+      val relEls =
+        relationships (part (resolveTarget (wbDirs, "_rels/" ^ wbFile ^ ".rels")))
       fun targetOf rid =
         case List.find (fn e => Xml.getAttr e "Id" = SOME rid) relEls of
             SOME e => reqAttr (e, "Target")
           | NONE => raise Xlsx ("no relationship with Id " ^ rid)
 
-      val wbRoot = parseDoc (part "xl/workbook.xml")
-      val sheetEls = Xml.byName "sheet" wbRoot
-      fun readSheet el0 =
-        let
-          val name = reqAttr (el0, "name")
-          val rid = reqAttr (el0, "r:id")
-          val target = targetOf rid
-          val xml = part ("xl/" ^ target)
-        in
-          { name = name, cells = parseWorksheet (sst, xml) }
-        end
+      val sstName =
+        case targetOfKind (relEls, "/sharedStrings") of
+            SOME target => resolveTarget (wbDirs, target)
+          | NONE => "xl/sharedStrings.xml"
+      val sst =
+        case findPart sstName of
+            NONE => Vector.fromList []
+          | SOME s => parseSst s
+
+      fun readSheet (name, rid) =
+        { name = name,
+          cells = parseWorksheet (sst, part (resolveTarget (wbDirs, targetOf rid))) }
     in
-      { sheets = List.map readSheet sheetEls }
+      { sheets = List.map readSheet (sheetEntries (parseDoc (part wbName))) }
     end
 
   (* ---- accessors --------------------------------------------------------- *)

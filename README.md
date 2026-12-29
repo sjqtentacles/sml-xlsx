@@ -56,7 +56,10 @@ lib/github.com/sjqtentacles/sml-xlsx/src/xlsx.mlb
   produced with the vendored `Xml.render`; the parts are packaged with the
   vendored `Zip`.
 - **Read** an `.xlsx`: unzip with `Zip`, parse parts with `Xml.parse`, and
-  recover sheet names, cell references, and cell values. Untrusted shared-string
+  recover sheet names, cell references, and cell values. Parts are located
+  through the package relationships, inline strings and shared (filled-down)
+  formulas are read, and error values and ISO dates come back as `Str` text.
+  Untrusted shared-string
   indices are bounds-checked, so a corrupt or hostile file degrades gracefully
   instead of crashing the reader (and does so identically on both compilers).
 - **Cell value variants**: `Num` (numbers), `Str` (pooled in the shared-string
@@ -99,7 +102,10 @@ val getCell    : sheet -> string -> value option
 `fromBytes` raises `Xlsx` (or `Zip` / `Xml` from the vendored libraries) on
 malformed input. Cells are written grouped row-major; a write→read round-trip
 preserves every sheet name and `(ref → value)` mapping (cell ordering within a
-sheet is normalized to row-major).
+sheet is normalized to row-major). Numbers are written with as many digits as
+it takes to read back the same real. Writing raises `Xlsx` for a malformed or
+repeated cell reference, a NaN or infinite number, and text that is not UTF-8;
+characters XML cannot hold are stored as SpreadsheetML `_xHHHH_` escapes.
 
 ### Supported vs. deferred
 
@@ -118,7 +124,7 @@ make all-tests   # both compilers
 make example     # write bin/demo.xlsx and read it back
 ```
 
-Both compilers report `39 passed, 0 failed`. The suite covers **golden XML**
+Both compilers report `108 passed, 0 failed`. The suite covers **golden XML**
 (the generated `xl/worksheets/sheet1.xml` and `xl/sharedStrings.xml` are
 asserted byte-for-byte against pinned references), write→read **round-trips**
 over every value variant (numbers, escaped strings, shared-string pooling,

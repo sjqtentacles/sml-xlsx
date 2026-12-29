@@ -10,5 +10,6 @@ test_golden.sml
 test_roundtrip.sml
 test_read.sml
 test_malformed.sml
+test_interop.sml
 entry.sml
 main.sml
