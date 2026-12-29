@@ -114,6 +114,14 @@ struct
          "C1 ''")
       val () = reads "a value that is no number is still refused"
         ("<row r=\"1\"><c r=\"A1\"><v>x</v></c></row>", "Xlsx: malformed number: x")
+      (* Poly/ML 5.9.2 reads these decimals as half their value *)
+      val () = Harness.check "powers of two read exactly"
+        (case #cells (hd (#sheets (X.fromBytes (book
+                ("<row r=\"1\"><c r=\"A1\"><v>2.220446049250313E-16</v></c>"
+                 ^ "<c r=\"B1\"><v>-9223372036854775808</v></c></row>", ""))))) of
+             [(_, X.Num a), (_, X.Num b)] =>
+               Real.== (a, Math.pow (2.0, ~52.0)) andalso Real.== (b, ~ (Math.pow (2.0, 63.0)))
+           | _ => false)
       val () = reads "an undefined cell type is still refused"
         ("<row r=\"1\"><c r=\"A1\" t=\"q\"><v>1</v></c></row>",
          "Xlsx: unsupported cell type: q")
