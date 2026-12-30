@@ -63,57 +63,53 @@ struct
     end
 
   (* ----- zlib (RFC 1950) ----- *)
+  fun zlibHeaderOk s =
+    String.size s >= 2 andalso
+    let
+      val cmf = byte s 0
+      val flg = byte s 1
+      val cm = cmf mod 16          (* compression method, must be 8 *)
+      val cinfo = cmf div 16       (* log2 (window size) - 8, at most 7 *)
+      val fdict = (flg div 32) mod 2   (* needs a preset dictionary *)
+    in
+      cm = 8 andalso cinfo <= 7 andalso fdict = 0
+      (* header check *)
+      andalso (cmf * 256 + flg) mod 31 = 0
+    end
+
+  (* the Adler-32 trailer (big-endian) at [tpos] must end the input *)
+  fun zlibTrailerOk (s, tpos, out) =
+    tpos + 4 = String.size s
+    andalso String.extract (s, tpos, NONE) = be32 (adler32 out)
+
   fun inflateZlib s =
-    if String.size s < 6 then NONE
+    if not (zlibHeaderOk s) then NONE
     else
-      let
-        val cmf = byte s 0
-        val flg = byte s 1
-        val cm = cmf mod 16          (* compression method, must be 8 *)
-        val fdict = (flg div 32) mod 2
-        (* header check: (cmf*256 + flg) mod 31 = 0 *)
-        val headerOk = (cmf * 256 + flg) mod 31 = 0
-        val bodyStart = if fdict = 1 then 6 else 2   (* skip DICTID if present *)
-      in
-        if cm <> 8 orelse not headerOk then NONE
-        else
-          let
-            val bodyLen = String.size s - bodyStart - 4
-          in
-            if bodyLen < 0 then NONE
-            else
-              let
-                val body = String.substring (s, bodyStart, bodyLen)
-              in
-                case Inflate.inflate body of
-                    NONE => NONE
-                  | SOME out =>
-                      let
-                        val tpos = String.size s - 4
-                        (* Adler-32 trailer is big-endian *)
-                        val trailer =
-                          Word32.orb
-                            (Word32.<< (Word32.fromInt (byte s tpos), 0w24),
-                             Word32.orb
-                               (Word32.<< (Word32.fromInt (byte s (tpos+1)), 0w16),
-                                Word32.orb
-                                  (Word32.<< (Word32.fromInt (byte s (tpos+2)), 0w8),
-                                   Word32.fromInt (byte s (tpos+3)))))
-                      in
-                        if adler32 out = trailer then SOME out else NONE
-                      end
-              end
-          end
-      end
+      case Inflate.inflateFrom (s, 2) of
+          NONE => NONE
+        | SOME (out, tpos) =>
+            if zlibTrailerOk (s, tpos, out) then SOME out else NONE
+
+  fun inflateZlibMax limit s =
+    if not (zlibHeaderOk s) then NONE
+    else
+      case Inflate.inflateMax limit (s, 2) of
+          NONE => NONE
+        | SOME {output, next = NONE} => SOME {output = output, complete = false}
+        | SOME {output, next = SOME tpos} =>
+            if zlibTrailerOk (s, tpos, output)
+            then SOME {output = output, complete = true} else NONE
 
   (* ----- gzip (RFC 1952) ----- *)
-  fun inflateGzip s =
-    if String.size s < 18 then NONE
-    else if byte s 0 <> 0x1f orelse byte s 1 <> 0x8b orelse byte s 2 <> 8
+  (* Decode the member starting at [start]: SOME (output, index after it). *)
+  fun gzipMember (s, start) =
+    if String.size s - start < 18 then NONE
+    else if byte s start <> 0x1f orelse byte s (start + 1) <> 0x8b
+            orelse byte s (start + 2) <> 8
     then NONE
     else
       let
-        val flg = byte s 3
+        val flg = byte s (start + 3)
         val fextra = (flg div 4) mod 2
         val fname = (flg div 8) mod 2
         val fcomment = (flg div 16) mod 2
@@ -129,39 +125,45 @@ struct
           if pos >= String.size s then pos
           else if byte s pos = 0 then pos + 1
           else skipZ (pos + 1)
-        val p1 = skipExtra 10
+        val p1 = skipExtra (start + 10)
         val p2 = if fname = 1 then skipZ p1 else p1
         val p3 = if fcomment = 1 then skipZ p2 else p2
         val bodyStart = if fhcrc = 1 then p3 + 2 else p3
-        val bodyLen = String.size s - bodyStart - 8
+        (* CRC16: the low half of the CRC-32 of the header before it *)
+        fun headerCrcOk () =
+          fhcrc = 0 orelse
+          String.substring (s, p3, 2) =
+            String.substring
+              (le32 (Crc32.crc (String.substring (s, start, p3 - start))), 0, 2)
       in
-        if bodyLen < 0 then NONE
+        if flg >= 32                        (* reserved bits must be zero *)
+           orelse bodyStart > String.size s - 8
+           orelse not (headerCrcOk ())
+        then NONE
         else
-          let
-            val body = String.substring (s, bodyStart, bodyLen)
-          in
-            case Inflate.inflate body of
-                NONE => NONE
-              | SOME out =>
-                  let
-                    val tpos = String.size s - 8
-                    (* CRC-32 and ISIZE are little-endian *)
-                    fun le32 base =
-                      Word32.orb
-                        (Word32.fromInt (byte s base),
-                         Word32.orb
-                           (Word32.<< (Word32.fromInt (byte s (base+1)), 0w8),
-                            Word32.orb
-                              (Word32.<< (Word32.fromInt (byte s (base+2)), 0w16),
-                               Word32.<< (Word32.fromInt (byte s (base+3)), 0w24))))
-                    val crcExpected = le32 tpos
-                    val isize = le32 (tpos + 4)
-                    val sizeOk =
-                      isize = Word32.fromInt (String.size out)
-                  in
-                    if Crc32.crc out = crcExpected andalso sizeOk
-                    then SOME out else NONE
-                  end
-          end
+          case Inflate.inflateFrom (s, bodyStart) of
+              NONE => NONE
+            | SOME (out, tpos) =>
+                (* CRC-32 and ISIZE, both little-endian *)
+                if tpos + 8 <= String.size s
+                   andalso String.substring (s, tpos, 8) =
+                             le32 (Crc32.crc out)
+                             ^ le32 (Word32.fromInt (String.size out))
+                then SOME (out, tpos + 8) else NONE
       end
+
+  (* A gzip file is one or more members back to back (RFC 1952 2.2); the output
+     is the concatenation of theirs. *)
+  fun inflateGzip s =
+    let
+      fun loop (pos, acc) =
+        case gzipMember (s, pos) of
+            NONE => NONE
+          | SOME (out, next) =>
+              if next = String.size s
+              then SOME (String.concat (List.rev (out :: acc)))
+              else loop (next, out :: acc)
+    in
+      loop (0, [])
+    end
 end

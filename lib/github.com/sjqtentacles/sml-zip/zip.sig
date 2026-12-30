@@ -15,7 +15,7 @@
    end-of-central-directory record.
 
    Writing is deterministic: the same entries and level always produce the
-   same bytes (DOS mod-time/-date fields are zeroed). *)
+   same bytes (every entry is dated 1980-01-01 00:00:00). *)
 
 signature ZIP =
 sig
@@ -31,7 +31,8 @@ sig
   type archive
 
   (* Raised on malformed input or an internal inconsistency (bad signature,
-     truncated record, failed inflate, CRC-32 mismatch). *)
+     truncated record, failed inflate, CRC-32 mismatch), and when writing an
+     archive the format cannot represent without ZIP64. *)
   exception Zip of string
 
   (* --- reading --- *)
@@ -52,7 +53,9 @@ sig
   (* --- writing --- *)
 
   (* Serialize entries to a ZIP archive. `level` is the DEFLATE level (0..9)
-     used for `Deflated` entries; `Stored` entries ignore it. *)
+     used for `Deflated` entries; `Stored` entries ignore it. Raises `Zip` for
+     more than 65535 entries, a name longer than 65535 bytes, or a size or
+     offset of 4 GiB. A name that is well-formed UTF-8 is flagged as such. *)
   val write : { entries : entry list, level : int } -> Word8Vector.vector
 
   (* --- convenience --- *)

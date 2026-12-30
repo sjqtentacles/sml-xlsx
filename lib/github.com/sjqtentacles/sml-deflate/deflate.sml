@@ -404,18 +404,24 @@ struct
           val () =
             if maxDepth > maxBits then
               let
-                val overflow = ref 0
                 val () =
                   let fun loop bits =
                         if bits > maxDepth then ()
-                        else (overflow := !overflow + Array.sub (bl, bits);
-                              Array.update (bl, maxBits, Array.sub (bl, maxBits)
+                        else (Array.update (bl, maxBits, Array.sub (bl, maxBits)
                                                           + Array.sub (bl, bits));
                               Array.update (bl, bits, 0);
                               loop (bits + 1))
                   in loop (maxBits + 1) end
-                fun rebalance () =
-                  if !overflow <= 0 then ()
+                (* the clamped code is over-subscribed; measure by how much, in
+                   units of one maxBits-long code *)
+                fun kraft (bits, sum) =
+                  if bits > maxBits then sum
+                  else kraft (bits + 1, sum + Array.sub (bl, bits) * p2 (maxBits - bits))
+                val excess = kraft (1, 0) - p2 maxBits
+                (* each step hangs one maxBits-long code beside the deepest
+                   shorter one, which lowers the sum by exactly one unit *)
+                fun rebalance excess =
+                  if excess <= 0 then ()
                   else
                     let
                       fun findBits bits =
@@ -425,11 +431,10 @@ struct
                       Array.update (bl, bits, Array.sub (bl, bits) - 1);
                       Array.update (bl, bits + 1, Array.sub (bl, bits + 1) + 2);
                       Array.update (bl, maxBits, Array.sub (bl, maxBits) - 1);
-                      overflow := !overflow - 2;
-                      rebalance ()
+                      rebalance (excess - 1)
                     end
               in
-                rebalance ()
+                rebalance excess
               end
             else ()
           (* sort used symbols by frequency desc, then symbol asc *)

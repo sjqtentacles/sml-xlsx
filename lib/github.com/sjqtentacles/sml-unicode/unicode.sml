@@ -19,9 +19,30 @@ struct
 
   fun inRange lo hi x = x >= lo andalso x <= hi
 
-  (* association-list lookup over the (sorted-ish but unindexed) data tables *)
-  fun assoc [] _ = NONE
-    | assoc ((k, v) :: rest) x = if k = x then SOME v else assoc rest x
+  (* Binary search in a vector sorted by codepoint. `order` compares the
+     codepoint sought with an entry. *)
+  fun search order v =
+    let
+      fun go (lo, hi) =
+        if lo >= hi then NONE
+        else
+          let
+            val mid = (lo + hi) div 2
+            val e = Vector.sub (v, mid)
+          in
+            case order e of
+              EQUAL => SOME e
+            | LESS => go (lo, mid)
+            | GREATER => go (mid + 1, hi)
+          end
+    in go (0, Vector.length v) end
+
+  (* value of cp in a (lo, hi, value) range table, or the default *)
+  fun rangeValue table default cp =
+    case search (fn (lo, hi, _) => if cp < lo then LESS
+                                   else if cp > hi then GREATER else EQUAL) table of
+      SOME (_, _, v) => v
+    | NONE => default
 
   val maxCodepoint = 0x10FFFF
   fun isSurrogate cp = inRange 0xD800 0xDFFF cp
@@ -150,39 +171,56 @@ struct
   (* combining class / decomposition / composition                     *)
   (* ----------------------------------------------------------------- *)
 
-  fun ccc cp = case assoc UnicodeData.combiningClass cp of SOME c => c | NONE => 0
+  val ccc = rangeValue UnicodeData.combiningClassRanges 0
 
-  (* Composition table: inverse of the length-2 canonical decompositions
-     whose first element is a starter. Built once at load. *)
-  val compositionTable : ((int * int) * int) list =
-    List.foldr
-      (fn ((cp, decomp), acc) =>
-         case decomp of
-           [a, b] => if ccc a = 0 then ((a, b), cp) :: acc else acc
-         | _ => acc)
-      []
-      UnicodeData.canonicalDecomp
+  val decompTable = Vector.fromList UnicodeData.canonicalDecomp
+
+  fun decompOf cp =
+    Option.map #2 (search (fn (k, _) => Int.compare (cp, k)) decompTable)
+
+  (* Composition table: inverse of the length-2 canonical decompositions whose
+     first element is a starter, less the composition exclusions. Built once at
+     load, as buckets indexed by a hash of the pair. *)
+  val buckets = 2048
+  (* reduced first, so that no int in the input can overflow *)
+  fun bucketOf (a, b) = ((a mod buckets) * 31 + b mod buckets) mod buckets
+
+  val compositionTable : ((int * int) * int) list vector =
+    let
+      val t = Array.array (buckets, [])
+      fun excluded cp = List.exists (fn x => x = cp) UnicodeData.compositionExclusions
+      fun add (cp, [a, b]) =
+            if ccc a = 0 andalso not (excluded cp)
+            then let val i = bucketOf (a, b)
+                 in Array.update (t, i, ((a, b), cp) :: Array.sub (t, i)) end
+            else ()
+        | add _ = ()
+    in
+      List.app add UnicodeData.canonicalDecomp;
+      Vector.tabulate (buckets, fn i => Array.sub (t, i))
+    end
 
   fun primaryComposite (a, b) =
     let
       fun look [] = NONE
         | look ((k, v) :: rest) = if k = (a, b) then SOME v else look rest
-    in look compositionTable end
+    in look (Vector.sub (compositionTable, bucketOf (a, b))) end
 
   (* full canonical decomposition (recursive) *)
   fun decompose cp =
-    case assoc UnicodeData.canonicalDecomp cp of
+    case decompOf cp of
       SOME ds => List.concat (List.map decompose ds)
     | NONE => [cp]
 
   (* canonical ordering: stable-sort each maximal run of non-starters by ccc *)
   fun stableSortByCcc xs =
     let
-      (* insertion sort, stable: a mark only moves before another of strictly
-         greater ccc, never past an equal one *)
+      (* insertion sort. foldr inserts from the right, so x came before
+         everything in the list: going in front of an equal class is what keeps
+         the input order. *)
       fun insert (x, []) = [x]
         | insert (x, y :: ys) =
-            if ccc x < ccc y then x :: y :: ys
+            if ccc x <= ccc y then x :: y :: ys
             else y :: insert (x, ys)
     in
       List.foldr (fn (x, acc) => insert (x, acc)) [] xs
@@ -254,89 +292,49 @@ struct
   (* width                                                              *)
   (* ----------------------------------------------------------------- *)
 
-  fun isCombiningMark cp =
-    inRange 0x0300 0x036F cp orelse   (* Combining Diacritical Marks      *)
-    inRange 0x0483 0x0489 cp orelse
-    inRange 0x0591 0x05BD cp orelse
-    inRange 0x0610 0x061A cp orelse
-    inRange 0x064B 0x065F cp orelse
-    inRange 0x06D6 0x06DC cp orelse
-    inRange 0x1AB0 0x1AFF cp orelse
-    inRange 0x1DC0 0x1DFF cp orelse
-    inRange 0x20D0 0x20FF cp orelse   (* Combining Marks for Symbols      *)
-    inRange 0xFE20 0xFE2F cp          (* Combining Half Marks             *)
-
-  fun isZeroWidth cp =
-    cp = 0x200B orelse cp = 0x200C orelse cp = 0x200D orelse
-    cp = 0xFEFF orelse inRange 0xFE00 0xFE0F cp   (* ZW(N)J, BOM, VS      *)
-
-  fun isWide cp =
-    inRange 0x1100 0x115F cp orelse   (* Hangul Jamo                      *)
-    cp = 0x2329 orelse cp = 0x232A orelse
-    inRange 0x2E80 0x303E cp orelse   (* CJK radicals .. symbols          *)
-    inRange 0x3041 0x33FF cp orelse   (* Kana, CJK symbols, enclosed      *)
-    inRange 0x3400 0x4DBF cp orelse   (* CJK Ext A                        *)
-    inRange 0x4E00 0x9FFF cp orelse   (* CJK Unified Ideographs           *)
-    inRange 0xA000 0xA4CF cp orelse   (* Yi                               *)
-    inRange 0xAC00 0xD7A3 cp orelse   (* Hangul Syllables                 *)
-    inRange 0xF900 0xFAFF cp orelse   (* CJK Compatibility Ideographs     *)
-    inRange 0xFE10 0xFE19 cp orelse   (* Vertical forms                   *)
-    inRange 0xFE30 0xFE6F cp orelse   (* CJK compatibility / small forms  *)
-    inRange 0xFF00 0xFF60 cp orelse   (* Fullwidth forms                  *)
-    inRange 0xFFE0 0xFFE6 cp orelse   (* Fullwidth signs                  *)
-    inRange 0x1F300 0x1FAFF cp orelse (* Emoji / pictographs              *)
-    inRange 0x20000 0x3FFFD cp        (* CJK Ext B and beyond             *)
-
-  fun width cp =
-    if isCombiningMark cp orelse isZeroWidth cp then 0
-    else if isWide cp then 2
-    else 1
+  val width = rangeValue UnicodeData.widthRanges 1
 
   (* ----------------------------------------------------------------- *)
-  (* grapheme cluster segmentation (UAX #29, common rules)              *)
+  (* extended grapheme cluster segmentation (UAX #29)                   *)
   (* ----------------------------------------------------------------- *)
 
-  datatype gbp = CR | LF | Control | Extend | ZWJ | RI
-              | L | V | T | LV | LVT | ExtPict | Other
-
-  fun isExtPict cp =
-    cp = 0x00A9 orelse cp = 0x00AE orelse cp = 0x2122 orelse
-    inRange 0x2190 0x21FF cp orelse
-    inRange 0x2300 0x23FF cp orelse
-    inRange 0x2600 0x27BF cp orelse
-    inRange 0x2B00 0x2BFF cp orelse
-    inRange 0x1F000 0x1FAFF cp
-
-  fun isExtend cp =
-    isCombiningMark cp orelse
-    cp = 0x200C orelse                (* ZWNJ                             *)
-    inRange 0xFE00 0xFE0F cp orelse   (* variation selectors              *)
-    inRange 0x1F3FB 0x1F3FF cp orelse (* emoji modifiers (skin tones)     *)
-    inRange 0xE0020 0xE007F cp        (* tag characters                   *)
+  (* Consonant is an Indic conjunct consonant (otherwise Other). Linker, a
+     conjunct virama, and Zwnj both behave as Extend except in GB9c. *)
+  datatype gbp = CR | LF | Control | Extend | Zwnj | Linker | ZWJ | RI
+              | L | V | T | LV | LVT | SpacingMark | Prepend | ExtPict
+              | Consonant | Other
 
   fun gbpOf cp =
-    if cp = 0x000D then CR
-    else if cp = 0x000A then LF
-    else if cp = 0x200D then ZWJ
-    else if inRange 0x1F1E6 0x1F1FF cp then RI
-    else if cp < 0x20 orelse inRange 0x7F 0x9F cp
-            orelse cp = 0x200B orelse cp = 0x2028 orelse cp = 0x2029
-            orelse cp = 0xFEFF then Control
-    else if isExtend cp then Extend
-    else if inRange 0x1100 0x115F cp then L
-    else if inRange 0x1160 0x11A7 cp then V
-    else if inRange 0x11A8 0x11FF cp then T
+    if cp = 0x200C then Zwnj
     else if inRange 0xAC00 0xD7A3 cp then
       (if (cp - 0xAC00) mod 28 = 0 then LV else LVT)
-    else if isExtPict cp then ExtPict
-    else Other
+    else
+      case rangeValue UnicodeData.graphemeBreakRanges 0 cp of
+        1 => CR
+      | 2 => LF
+      | 3 => Control
+      | 4 => Extend
+      | 5 => ZWJ
+      | 6 => RI
+      | 7 => L
+      | 8 => V
+      | 9 => T
+      | 10 => SpacingMark
+      | 11 => Prepend
+      | 12 => ExtPict
+      | 13 => Consonant
+      | 14 => Linker
+      | _ => Other
 
   (* emoji-ZWJ tracking state for GB11 *)
   datatype estate = ENone | EPict | EPictZwj
 
-  (* break between prev and curr, given (riCount, emojiState) of the cluster
-     that prev currently belongs to *)
-  fun breaks (prev, curr, ri, emoji) =
+  (* conjunct tracking state for GB9c: a consonant seen, then a linker *)
+  datatype cstate = CNone | CConsonant | CLinked
+
+  (* break between prev and curr, given (riCount, emojiState, conjunctState) of
+     the cluster that prev currently belongs to *)
+  fun breaks (prev, curr, ri, emoji, conj) =
     case (prev, curr) of
       (CR, LF) => false                              (* GB3  *)
     | (Control, _) => true                           (* GB4  *)
@@ -356,7 +354,12 @@ struct
     | (LVT, T) => false                              (* GB8  *)
     | (T, T) => false
     | (_, Extend) => false                           (* GB9  *)
+    | (_, Zwnj) => false                             (* GB9  *)
+    | (_, Linker) => false                           (* GB9  *)
     | (_, ZWJ) => false                              (* GB9  *)
+    | (_, SpacingMark) => false                      (* GB9a *)
+    | (Prepend, _) => false                          (* GB9b *)
+    | (_, Consonant) => conj <> CLinked              (* GB9c *)
     | (ZWJ, ExtPict) => emoji <> EPictZwj            (* GB11 *)
     | (RI, RI) => not (ri mod 2 = 1)                 (* GB12/13 *)
     | _ => true                                      (* GB999 *)
@@ -371,8 +374,18 @@ struct
         case cat of
           ExtPict => EPict
         | Extend  => if emoji = EPict then EPict else ENone
+        | Zwnj    => if emoji = EPict then EPict else ENone
+        | Linker  => if emoji = EPict then EPict else ENone
         | ZWJ     => if emoji = EPict then EPictZwj else ENone
         | _       => ENone
+
+      fun nextConj (conj, cat) =
+        case cat of
+          Consonant => CConsonant
+        | Linker    => if conj = CNone then CNone else CLinked
+        | Extend    => conj
+        | ZWJ       => conj
+        | _         => CNone
 
       fun nextRi (ri, prevWasRi, cat, broke) =
         case cat of
@@ -380,30 +393,33 @@ struct
         | _  => 0
 
       (* clusters built in reverse; each cluster is a list of cps in order *)
-      fun go (acc, cur, _, _, _, _, []) =
+      fun go (acc, cur, _, _, _, _, _, []) =
             List.rev (List.map List.rev (cur :: acc))
-        | go (acc, cur, prevCat, ri, emoji, prevWasRi, cp :: rest) =
+        | go (acc, cur, prevCat, ri, emoji, conj, prevWasRi, cp :: rest) =
             let val cat = catOf cp
             in
               case cur of
                 [] =>
                   go (acc, [cp], cat, nextRi (ri, false, cat, true),
-                      nextEmoji (ENone, cat), cat = RI, rest)
+                      nextEmoji (ENone, cat), nextConj (CNone, cat),
+                      cat = RI, rest)
               | _ =>
-                  if breaks (prevCat, cat, ri, emoji) then
+                  if breaks (prevCat, cat, ri, emoji, conj) then
                     go (cur :: acc, [cp], cat,
                         nextRi (ri, false, cat, true),
-                        nextEmoji (ENone, cat), cat = RI, rest)
+                        nextEmoji (ENone, cat), nextConj (CNone, cat),
+                        cat = RI, rest)
                   else
                     go (acc, cp :: cur, cat,
                         nextRi (ri, prevWasRi, cat, false),
-                        nextEmoji (emoji, cat), cat = RI, rest)
+                        nextEmoji (emoji, cat), nextConj (conj, cat),
+                        cat = RI, rest)
             end
 
       val clusters =
         case cps of
           [] => []
-        | _ => go ([], [], Other, 0, ENone, false, cps)
+        | _ => go ([], [], Other, 0, ENone, CNone, false, cps)
     in
       List.map encodeUtf8 clusters
     end

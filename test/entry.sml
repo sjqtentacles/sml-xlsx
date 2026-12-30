@@ -6,6 +6,7 @@ fun runAllSuites () =
   ; RoundtripTests.run ()
   ; ReadTests.run ()
   ; MalformedTests.run ()
+  ; InteropTests.run ()
   ; Harness.run () )
 
 fun main () =

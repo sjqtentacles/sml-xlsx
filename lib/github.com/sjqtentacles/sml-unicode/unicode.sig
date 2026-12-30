@@ -9,10 +9,11 @@
    are ordinary SML `string`s (a sequence of 8-bit `char`s); the codecs map
    between such byte strings and codepoint lists.
 
-   The normalization / case / width operations are backed by a *curated
-   subset* of the Unicode Character Database (see `data.sml` and the README's
-   "Scope of Unicode data shipped" section). They are correct on the covered
-   ranges and degrade gracefully (identity / width 1) outside them. *)
+   Normalization, grapheme segmentation and width use tables from the Unicode
+   Character Database, version 16.0.0 (see `data.sml`). Two parts are
+   incomplete: `normalize` leaves Hangul as it is, and `caseFold` covers only
+   the ranges listed in the README's "Scope of Unicode data shipped" section.
+   Codepoints outside those are returned unchanged. *)
 
 signature UNICODE =
 sig
@@ -50,7 +51,8 @@ sig
   datatype form = NFC | NFD
 
   (* Canonical normalization. NFD fully (canonically) decomposes and
-     canonically orders combining marks; NFC additionally recomposes. *)
+     canonically orders combining marks; NFC additionally recomposes. Hangul
+     syllables and jamo are neither decomposed nor composed. *)
   val normalize : form -> int list -> int list
 
   (* ---- Case folding ---- *)
@@ -61,13 +63,15 @@ sig
 
   (* ---- Segmentation ---- *)
 
-  (* Split a UTF-8 string into extended grapheme clusters (UAX #29, common
-     rules), each returned as a UTF-8 substring. *)
+  (* Split a UTF-8 string into extended grapheme clusters (UAX #29), each
+     returned as a UTF-8 substring. Raises `Malformed` on invalid UTF-8. *)
   val graphemes : string -> string list
 
   (* ---- Width ---- *)
 
-  (* Monospace display width of a codepoint: 0 for combining / zero-width,
-     2 for East-Asian wide / fullwidth, otherwise 1. *)
+  (* Monospace display width of a codepoint: 0 for nonspacing and enclosing
+     marks, format characters (except the soft hyphen) and conjoining Hangul
+     vowels and trailing consonants; 2 for East-Asian wide / fullwidth, which
+     includes most emoji; otherwise 1, control characters included. *)
   val width : int -> int
 end
